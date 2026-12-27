@@ -1,0 +1,1316 @@
+#include "battle.h"
+#include "gfx.h"
+#include "text.h"
+#include "audio.h"
+#include "chars.h"
+#include "env.h"
+#include "font.h"
+#include "enemy_data.h"
+#include "item_data.h"
+
+/* Xenoblade-style Battle System
+ * Visual: Golden Sun style (party bottom, enemy top, still backdrop)
+ * Mechanics: Xenoblade Chronicles inspired
+ * - Auto-attacks build Talent Gauge
+ * - Arts with cooldowns (not TP)
+ * - Talent Art (fills from auto-attacks, powerful)
+ * - Monado Arts: Vision, Shield, Speed, Buster, Purge
+ * - Aggro/Threat system
+ * - Break > Topple > Daze chain
+ * - Chain Attack (party combo)
+ * - Party AI with tactics
+ */
+
+#define ENEMY_X 160
+#define ENEMY_Y 94
+#define NALLY 5
+#define NPOP 6
+#define NFX 12
+#define FX_TOTAL 512
+#define MAX_ARTS 16
+#define MAX_ENEMIES 3
+
+enum {
+    AS_IDLE, AS_AUTO, AS_DASH, AS_STRIKE, AS_BACK,
+    AS_CAST, AS_HURT, AS_DOWN, AS_VICTORY, AS_CHAIN
+};
+enum {
+    CMD_AUTO, CMD_ART1, CMD_ART2, CMD_ART3, CMD_TALENT, CMD_GUARD, CMD_CHAIN
+};
+enum {
+    ES_IDLE, ES_WINDUP, ES_LUNGE, ES_RETURN, ES_HURT,
+    ES_DYING, ES_GONE, ES_TOPPLE, ES_DAZE
+};
+enum {
+    BS_INTRO, BS_FIGHT, BS_WAVE, BS_VICTORY, BS_LOSE,
+    BS_CHAIN_INTRO, BS_CHAIN_SELECT, BS_CHAIN_EXEC, BS_DONE
+};
+enum {
+    FX_SLASH, FX_HIT, FX_MONADO, FX_HEAL, FX_BOOM,
+    FX_BREAK, FX_TOPPLE, FX_DAZE, FX_SHIELD, FX_SPEED
+};
+enum {
+    MON_NONE, MON_VISION, MON_SHIELD, MON_SPEED, MON_BUSTER, MON_PURGE
+};
+enum {
+    TACT_BALANCED, TACT_AGGRO, TACT_HEAL, TACT_DPS, TACT_SUPPORT
+};
+enum {
+    ART_PHYSICAL, ART_ETHER, ART_HEAL, ART_BUFF, ART_DEBUFF, ART_BREAK, ART_TOPPLE, ART_DAZE
+};
+enum {
+    STATUS_NONE, STATUS_BREAK, STATUS_TOPPLE, STATUS_DAZE,
+    STATUS_BLEED, STATUS_BURN, STATUS_POISON, STATUS_SLOW,
+    STATUS_HASTE, STATUS_SHIELD, STATUS_EVADE_UP, STATUS_ARTS_SEAL
+};
+
+typedef struct {
+    const char *name;
+    int cost;           /* cooldown frames (60fps base) */
+    int cd;             /* current cooldown */
+    int dmg;            /* base damage/heal */
+    int type;           /* ART_* */
+    int status;         /* inflicts status */
+    int status_dur;     /* duration in frames */
+    int range;          /* 0=self, 1=enemy, 2=ally, 3=aoe */
+    const char *label;
+} ArtDef;
+
+typedef struct {
+    const char *name;
+    const SpriteSheet *sh;
+    SheetRT *rt;
+    int tile, maxhp, hp, atk, def, ether, agi, luck;
+    int talent, talent_max;
+    int atb, atb_base;  /* auto-attack timer */
+    s16 hx, hy, ox, oy;
+    u16 t;
+    u8 state, cmd, guard, last_frame, flash;
+    u8 monado_art;      /* current Monado art active */
+    u8 tactic;          /* AI tactic */
+    u8 is_healer;       /* prefers healing arts */
+    ArtDef arts[MAX_ARTS];
+    u8 n_arts;
+    int threat;         /* aggro */
+    int status[16];     /* status effect timers (8 ids + 8 durations) */
+    int chain_order;    /* for chain attacks */
+    bool in_chain;
+
+    /* Equipment & Gems */
+    u16 weapon, armor, accessory;   /* equip indices from g_equip_defs */
+    u8 gem_slots[3];                /* gem indices for weapon/armor/accessory */
+    u16 skills[3];                  /* equipped skill indices from g_skill_defs */
+} Ally;
+
+typedef struct {
+    const char *name;
+    const SpriteSheet *sh;
+    SheetRT *rt;
+    int tile, maxhp, hp, atk, def, ether, agi;
+    int atb, atb_need;
+    int dmg, vision_dmg, vision_every, count;
+    s16 ox, oy;
+    u16 t;
+    u8 state, last_frame, flash, target;
+    u8 status[8];
+    int break_resist;   /* resistance to break */
+    int topple_resist;
+    int daze_resist;
+    bool is_faced;      /* Faced Mechon */
+    int aura;           /* 0=none, 1=spike, 2=ether shield */
+    int aura_timer;
+    u16 arts[5];        /* enemy art IDs from data */
+    u8 n_arts;
+} Enemy;
+
+typedef struct { u8 on, kind, t; s16 x, y; } Fx;
+typedef struct { u8 on; u16 t; s16 x, y; int value; int type; } Pop;
+
+static Ally A[NALLY];
+static Enemy E[MAX_ENEMIES];
+static u8 n_enemies;
+static int s_tgt;                       /* enemy the party is currently hitting */
+static Fx s_fx[NFX];
+static Pop s_pop[NPOP];
+static u8 s_pop_gfx[NPOP][1024] ALIGN4 EWRAM_BSS;
+static int s_state, s_wave, s_t, s_menu_who, s_menu_sel, s_menu_n;
+static int s_menu_items[8];
+static int s_monado, s_vision_left, s_vision_target, s_shield_t, s_speed_t, s_buster_t, s_purge_t;
+static int s_fx_tile, s_pop_tile, s_pop_pal;
+static bool s_single, s_won, s_auto, s_ui_dirty, s_chain_active;
+static int s_chain_count, s_chain_max, s_chain_mult;
+static int s_chain_gauge[NALLY];
+
+static const u16 k_pop_pal[16] = {
+    0, RGB8(255,255,255), RGB8(24,20,60), RGB8(255,90,90), RGB8(110,255,140), RGB8(255,220,90),
+    RGB8(120,220,255), RGB8(255,100,200), RGB8(180,120,255), RGB8(100,255,255),
+    RGB8(255,150,80), 0, 0, 0, 0, 0
+};
+static const u8 k_fx_frames[10] = {4,4,4,4,6,4,4,4,4,4};
+static const u8 k_fx_speed[10] = {3,3,5,5,4,4,4,4,3,3};
+static const u16 k_fx_off[10] = {0,64,80,144,160,224,256,288,320,352};
+
+static void ally_pos(const Ally *a, int *x, int *y);
+static void popup_num(int x, int y, int value, int col);
+
+static int rnd(int n) { return n ? rand_range(n) : 0; }
+static int clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+/* Forward declarations */
+static void ally_pos(const Ally *a, int *x, int *y);
+
+/* ===== Status Effect Helpers ===== */
+static bool has_status(Ally *a, int status) {
+    for (int i = 0; i < 8; i++) if (a->status[i] == status && a->status[i+8] > 0) return true;
+    return false;
+}
+
+static bool enemy_has_status(Enemy *e, int status) {
+    for (int i = 0; i < 8; i++) if (e->status[i] == status) return true;
+    return false;
+}
+
+static void apply_status(Ally *a, int status, int dur) {
+    for (int i = 0; i < 8; i++) {
+        if (a->status[i] == 0 || a->status[i] == status) {
+            a->status[i] = (u8)status;
+            a->status[i+8] = dur;
+            return;
+        }
+    }
+}
+
+static void apply_enemy_status(Enemy *e, int status, int dur) {
+    for (int i = 0; i < 8; i++) {
+        if (e->status[i] == 0 || e->status[i] == status) {
+            e->status[i] = (u8)status;
+            return;
+        }
+    }
+}
+
+static void tick_status(Ally *a) {
+    for (int i = 0; i < 8; i++) if (a->status[i+8] > 0) {
+        int s = a->status[i];
+        a->status[i+8]--;
+        if (a->status[i+8] == 0) a->status[i] = 0;
+        /* Status effects */
+        if (s == STATUS_BLEED && (a->status[i+8] % 60) == 0) {
+            a->hp = clamp(a->hp - 3, 0, a->maxhp);
+            int x, y; ally_pos(a, &x, &y); popup_num(x, y - 28, 3, 3);
+        }
+        if (s == STATUS_BURN && (a->status[i+8] % 60) == 0) {
+            a->hp = clamp(a->hp - 5, 0, a->maxhp);
+            int x, y; ally_pos(a, &x, &y); popup_num(x, y - 28, 5, 3);
+        }
+        if (s == STATUS_POISON && (a->status[i+8] % 120) == 0) {
+            a->hp = clamp(a->hp - 8, 0, a->maxhp);
+            int x, y; ally_pos(a, &x, &y); popup_num(x, y - 28, 8, 5);
+        }
+    }
+}
+
+static void tick_enemy_status(Enemy *e) {
+    for (int i = 0; i < 8; i++) if (e->status[i]) {
+        int s = e->status[i];
+        /* Duration tracked via separate timer if needed */
+        if (s == STATUS_TOPPLE || s == STATUS_DAZE) {
+            /* These are state-based, handled in enemy_update */
+        }
+        if (s == STATUS_BLEED && (s_t % 60) == 0) {
+            e->hp = clamp(e->hp - 5, 0, e->maxhp);
+            popup_num(ENEMY_X + rnd(20) - 10, ENEMY_Y - 46, 5, 3);
+        }
+    }
+    if (e->aura_timer > 0) e->aura_timer--;
+    if (e->aura_timer == 0) e->aura = 0;
+}
+
+/* ===== FX / Popups ===== */
+static void fx_spawn(int kind, int x, int y) {
+    for (int i = 0; i < NFX; i++) if (!s_fx[i].on) {
+        s_fx[i].on = 1; s_fx[i].kind = (u8)kind; s_fx[i].t = 0;
+        s_fx[i].x = (s16)x; s_fx[i].y = (s16)y;
+        return;
+    }
+}
+
+static void pop_px(u8 *g, int x, int y, int c) {
+    if ((unsigned)x >= 64 || (unsigned)y >= 32) return;
+    u8 *p = &g[(((y >> 3) * 8 + (x >> 3)) << 5) + ((y & 7) << 2) + ((x & 7) >> 1)];
+    if (x & 1) *p = (u8)((*p & 15) | (c << 4)); else *p = (u8)((*p & 0xF0) | c);
+}
+
+static void pop_glyph(u8 *g, int x, int y, int gi, int col) {
+    const u16 *rows = &font_rows[gi * FONT_H];
+    for (int j = 0; j < FONT_H; j++) {
+        u16 bits = rows[j];
+        for (int i = 0; bits; i++, bits <<= 1)
+            if (bits & 0x8000) pop_px(g, x + i, y + j, col);
+    }
+}
+
+static void popup(int x, int y, const char *s, int col) {
+    int slot = 0;
+    for (int i = 0; i < NPOP; i++) if (!s_pop[i].on) { slot = i; break; }
+    u8 *g = s_pop_gfx[slot];
+    for (int i = 0; i < 1024; i++) g[i] = 0;
+    int base = (64 - cv_width(s)) >> 1;
+    for (int pass = 0; pass < 2; pass++) {
+        int px = base + (pass ? 0 : 1), py = 10 + (pass ? 0 : 1);
+        for (const char *p = s; *p; p++) {
+            int gi = (unsigned char)*p - FONT_FIRST;
+            if (gi < 0 || gi >= FONT_COUNT) gi = '?' - FONT_FIRST;
+            if (*p != ' ') pop_glyph(g, px, py, gi, pass ? col : 2);
+            px += font_adv[gi];
+        }
+    }
+    gfx_queue_copy(OBJ_TILE(s_pop_tile + slot * 32), g, 1024);
+    s_pop[slot].on = 1; s_pop[slot].t = 0; s_pop[slot].x = (s16)x; s_pop[slot].y = (s16)y;
+    s_pop[slot].value = 0; s_pop[slot].type = col;
+}
+
+static void popup_num(int x, int y, int value, int col) {
+    char rev[8], out[8];
+    int n = 0;
+    if (value < 0) value = 0;
+    do { rev[n++] = (char)('0' + bios_mod(value, 10)); value = bios_div(value, 10); } while (value);
+    for (int i = 0; i < n; i++) out[i] = rev[n - 1 - i];
+    out[n] = 0;
+    popup(x, y, out, col);
+}
+
+/* ===== Position Helpers ===== */
+static void ally_pos(const Ally *a, int *x, int *y) {
+    *x = a->hx + a->ox;
+    *y = a->hy + a->oy;
+}
+
+static int alive_count(void) {
+    int n = 0;
+    for (int i = 0; i < NALLY; i++) if (A[i].hp > 0) n++;
+    return n;
+}
+
+static int highest_threat(void) {
+    int best = 0, best_t = -1;
+    for (int i = 0; i < NALLY; i++) if (A[i].hp > 0 && A[i].threat > best_t) {
+        best_t = A[i].threat; best = i;
+    }
+    return best;
+}
+
+/* ===== Skill Passive Effects ===== */
+static bool has_skill(Ally *a, int skill_id) {
+    for (int i = 0; i < 3; i++) {
+        if (a->skills[i] == skill_id) return true;
+    }
+    return false;
+}
+
+static void apply_skill_passives(Ally *a) {
+    /* First Strike - handled in ATB initialization */
+    /* Early Bird - handled in ATB initialization */
+
+    /* Counter - triggers on physical hit taken */
+    /* Critical Eye - increases crit rate */
+    /* Evasion - increases physical evasion */
+
+    if (has_skill(a, 6)) a->ether = (a->ether * 115) / 100;  /* Ether Up */
+    if (has_skill(a, 7)) a->atk = (a->atk * 115) / 100;      /* Strength Up */
+    if (has_skill(a, 8)) { a->maxhp = (a->maxhp * 120) / 100; if (a->hp > a->maxhp) a->hp = a->maxhp; }  /* HP Up */
+    if (has_skill(a, 9)) a->agi = (a->agi * 120) / 100;      /* Agility Up */
+    if (has_skill(a, 10)) a->atb_base = (a->atb_base * 75) / 100;  /* Talent Boost - faster ATB fill */
+
+    /* Daze Resist - reduces daze duration */
+    /* Topple Resist - reduces topple duration */
+    /* Break Resist - reduces break duration */
+    /* Poison Resist - reduces poison damage */
+    /* Burn Resist - reduces burn damage */
+    /* Slow Resist - reduces slow duration */
+    /* Arts Seal Resist - reduces arts seal duration */
+
+    if (has_skill(a, 18)) {
+        /* Auto Heal - handled in turn update */
+    }
+    if (has_skill(a, 19)) {
+        /* MP Saver - reduces art cooldowns */
+        for (int i = 0; i < a->n_arts; i++) {
+            a->arts[i].cd = (a->arts[i].cd * 90) / 100;
+        }
+    }
+    if (has_skill(a, 20)) {
+        /* Chain Boost - handled in chain attack */
+    }
+    if (has_skill(a, 21)) {
+        /* Vision Extend - handled in vision logic */
+    }
+    if (has_skill(a, 22)) {
+        /* Shield Master - handled in Monado Shield */
+    }
+    if (has_skill(a, 23)) {
+        /* Speed Master - handled in Monado Speed */
+    }
+    if (has_skill(a, 24)) {
+        /* Buster Master - handled in Monado Buster */
+    }
+    if (has_skill(a, 25)) {
+        /* Purge Master - handled in Monado Purge */
+    }
+    if (has_skill(a, 26)) {
+        /* Healer's Gift - handled in healing arts */
+    }
+    if (has_skill(a, 27)) {
+        /* Tank Stance - increases threat generation */
+    }
+    if (has_skill(a, 28)) {
+        /* DPS Focus - handled in damage calc */
+    }
+    if (has_skill(a, 29)) {
+        /* Support Aura - party ether defense bonus */
+    }
+
+    /* Character-unique skills */
+    if (has_skill(a, 30)) {
+        /* Monado Mastery - all Monado arts cooldown -20% */
+        for (int i = 0; i < a->n_arts; i++) {
+            /* Monado arts are those with specific names or types */
+            if (a->arts[i].type == ART_BUFF || a->arts[i].type == ART_DEBUFF) {
+                a->arts[i].cd = (a->arts[i].cd * 80) / 100;
+            }
+        }
+    }
+    if (has_skill(a, 31)) {
+        /* Heavy Hitter - physical arts ignore 25% defense */
+    }
+    if (has_skill(a, 32)) {
+        /* Swift Wings - evasion +25%, counter rate +15% */
+    }
+    if (has_skill(a, 33)) {
+        /* Peerless - evade all when below 25% HP (once per battle) */
+    }
+    if (has_skill(a, 34)) {
+        /* Starlight Blessing - ether arts heal party for 10% of damage */
+    }
+}
+
+/* ===== Equipment & Gem Stat Application ===== */
+static void apply_equip_bonuses(Ally *a) {
+    if (a->weapon != 0xFFFF && a->weapon < EQUIP_COUNT) {
+        const EquipDef *eq = &g_equip_defs[a->weapon];
+        a->atk += eq->atk; a->def += eq->def; a->ether += eq->ether; a->agi += eq->agi;
+        a->maxhp += eq->hp_bonus; if (a->hp > a->maxhp) a->hp = a->maxhp;
+        a->talent_max += eq->talent_bonus; if (a->talent > a->talent_max) a->talent = a->talent_max;
+    }
+    if (a->armor != 0xFFFF && a->armor < EQUIP_COUNT) {
+        const EquipDef *eq = &g_equip_defs[a->armor];
+        a->atk += eq->atk; a->def += eq->def; a->ether += eq->ether; a->agi += eq->agi;
+        a->maxhp += eq->hp_bonus; if (a->hp > a->maxhp) a->hp = a->maxhp;
+        a->talent_max += eq->talent_bonus; if (a->talent > a->talent_max) a->talent = a->talent_max;
+    }
+    if (a->accessory != 0xFFFF && a->accessory < EQUIP_COUNT) {
+        const EquipDef *eq = &g_equip_defs[a->accessory];
+        a->atk += eq->atk; a->def += eq->def; a->ether += eq->ether; a->agi += eq->agi;
+        a->maxhp += eq->hp_bonus; if (a->hp > a->maxhp) a->hp = a->maxhp;
+        a->talent_max += eq->talent_bonus; if (a->talent > a->talent_max) a->talent = a->talent_max;
+    }
+    /* Gem bonuses */
+    for (int i = 0; i < 3; i++) {
+        if (a->gem_slots[i] != 0xFF && a->gem_slots[i] < GEM_COUNT) {
+            const GemDef *gem = &g_gem_defs[a->gem_slots[i]];
+            switch (gem->type) {
+                case 0: a->atk += gem->value; break;      /* Attack */
+                case 1: a->ether += gem->value; break;    /* Ether */
+                case 2: a->agi += gem->value; break;      /* Agility */
+                case 3: a->maxhp += gem->value; break;    /* HP */
+                case 4: a->talent_max += gem->value; break; /* Talent */
+            }
+        }
+    }
+}
+
+/* ===== Damage Calculation ===== */
+static int calc_damage(int atk, int def, int base, int variance) {
+    int dmg = base + (atk - def / 2) + rnd(variance);
+    return dmg < 1 ? 1 : dmg;
+}
+
+static int calc_ether_dmg(int ether, int def, int base, int variance) {
+    int dmg = base + (ether - def / 3) + rnd(variance);
+    return dmg < 1 ? 1 : dmg;
+}
+
+/* ===== Ally Hurt / Heal ===== */
+static void ally_hurt(int i, int dmg, bool is_ether) {
+    Ally *a = &A[i];
+    int x, y;
+    if (a->guard) dmg >>= 1;
+    if (has_status(a, STATUS_SHIELD)) dmg = 0;
+    if (has_status(a, STATUS_EVADE_UP) && rnd(3) == 0) {
+        popup_num(a->hx, a->hy - 28, 0, 6); /* MISS */
+        return;
+    }
+    a->hp -= dmg;
+    ally_pos(a, &x, &y);
+    popup_num(x, y - 28, dmg, is_ether ? 7 : 3);
+    fx_spawn(FX_HIT, x, y - 14);
+    a->talent += 5; if (a->talent > a->talent_max) a->talent = a->talent_max;
+    a->flash = 8;
+    if (a->hp <= 0) {
+        a->hp = 0; a->state = AS_DOWN; a->atb = 0;
+        if (s_menu_who == i) s_menu_who = -1;
+    } else { a->state = AS_HURT; a->t = 0; }
+    sfx_play(a->guard ? SFX_GUARD : SFX_ENEMY_ATK);
+    gfx_shake(2, 8);
+    s_ui_dirty = true;
+}
+
+static void ally_heal(int i, int amt) {
+    Ally *a = &A[i];
+    int x, y;
+    a->hp += amt;
+    if (a->hp > a->maxhp) a->hp = a->maxhp;
+    ally_pos(a, &x, &y);
+    popup(x, y - 34, "HEAL", 4);
+    fx_spawn(FX_HEAL, x, y - 20);
+    s_ui_dirty = true;
+}
+
+/* ===== Enemy Hurt ===== */
+static bool all_enemies_dead(void) {
+    for (int i = 0; i < n_enemies; i++) if (E[i].hp > 0) return false;
+    return true;
+}
+
+/* point s_tgt at the first living enemy (stays on the current one while it lives) */
+static void retarget(void) {
+    if (s_tgt < n_enemies && E[s_tgt].hp > 0) return;
+    for (int i = 0; i < n_enemies; i++) if (E[i].hp > 0) { s_tgt = i; return; }
+}
+
+static void enemy_hurt(int idx, int dmg, bool crit, bool is_ether, int status, int status_dur) {
+    Enemy *e = &E[idx];
+    e->hp -= dmg;
+    if (e->hp < 0) e->hp = 0;
+    e->flash = 8;
+    popup_num(ENEMY_X + rnd(20) - 10, ENEMY_Y - 46, dmg, crit ? 5 : (is_ether ? 7 : 1));
+    fx_spawn(FX_HIT, ENEMY_X + rnd(24) - 12, ENEMY_Y - 28 + rnd(18));
+    sfx_play(crit ? SFX_CRIT : SFX_HIT);
+    gfx_shake(crit ? 3 : 1, crit ? 10 : 5);
+    s_ui_dirty = true;
+    if (status) apply_enemy_status(e, status, status_dur);
+    if (e->hp <= 0 && e->state != ES_DYING && e->state != ES_GONE) {
+        e->state = ES_DYING; e->t = 0; fx_spawn(FX_BOOM, ENEMY_X, ENEMY_Y - 30); sfx_play(SFX_EXPLODE);
+    }
+}
+
+/* ===== Art Definitions ===== */
+static const ArtDef shulk_arts[] = {
+    {"Slit Edge",     180, 0, 30, ART_PHYSICAL, 0, 0, 1, "Slit Edge"},
+    {"Back Slash",    300, 0, 52, ART_PHYSICAL, STATUS_BREAK, 300, 1, "Back Slash"},
+    {"Air Slash",     240, 0, 40, ART_PHYSICAL, 0, 0, 1, "Air Slash"},
+    {"Stream Edge",   360, 0, 60, ART_ETHER,    STATUS_BLEED, 360, 1, "Stream Edge"},
+    {"Light Heal",    420, 0, 50, ART_HEAL,     0, 0, 2, "Light Heal"},
+    {"Shadow Eye",    300, 0, 0,  ART_DEBUFF,   STATUS_SLOW, 480, 1, "Shadow Eye"},
+    {"Battle Soul",   480, 0, 0,  ART_BUFF,     STATUS_HASTE, 600, 0, "Battle Soul"},
+    {"", 0,0,0,0,0,0,0,""}
+};
+
+static const ArtDef reyn_arts[] = {
+    {"Stone Sunder",  240, 0, 44, ART_PHYSICAL, STATUS_BREAK, 300, 1, "Stone Sunder"},
+    {"Wide Slash",    180, 0, 28, ART_PHYSICAL, 0, 0, 3, "Wide Slash"},
+    {"Mad Taunt",     300, 0, 0,  ART_BUFF,     STATUS_SHIELD, 480, 0, "Mad Taunt"},
+    {"Wild Down",     360, 0, 48, ART_PHYSICAL, STATUS_TOPPLE, 240, 1, "Wild Down"},
+    {"Rage",          420, 0, 0,  ART_BUFF,     STATUS_HASTE, 600, 0, "Rage"},
+    {"Ultimate Smash",540, 0, 80, ART_PHYSICAL, STATUS_DAZE, 300, 1, "Ultimate Smash"},
+    {"", 0,0,0,0,0,0,0,""}
+};
+
+static const ArtDef fiora_arts[] = {
+    {"Edge Thrust",   180, 0, 32, ART_PHYSICAL, 0, 0, 1, "Edge Thrust"},
+    {"Double Edge",   240, 0, 40, ART_PHYSICAL, 0, 0, 1, "Double Edge"},
+    {"Sky Heal",      300, 0, 60, ART_HEAL,     0, 0, 2, "Sky Heal"},
+    {"Daze",          360, 0, 36, ART_PHYSICAL, STATUS_DAZE, 240, 1, "Daze"},
+    {"Final Cross",   480, 0, 72, ART_PHYSICAL, 0, 0, 1, "Final Cross"},
+    {"Wind Devour",   420, 0, 55, ART_ETHER,    0, 0, 1, "Wind Devour"},
+    {"", 0,0,0,0,0,0,0,""}
+};
+
+static const ArtDef monado_arts[] = {
+    {"Monado Vision",  600, 0, 0,  ART_BUFF,     0, 0, 0, "Vision"},
+    {"Monado Shield",  600, 0, 0,  ART_BUFF,     STATUS_SHIELD, 420, 0, "Shield"},
+    {"Monado Speed",   600, 0, 0,  ART_BUFF,     STATUS_EVADE_UP, 420, 0, "Speed"},
+    {"Monado Buster",  720, 0, 0,  ART_DEBUFF,   0, 0, 1, "Buster"},
+    {"Monado Purge",   720, 0, 0,  ART_DEBUFF,   0, 0, 3, "Purge"},
+    {"Monado Cyclone", 840, 0, 90, ART_ETHER,    0, 0, 3, "Cyclone"},
+    {"Monado Armour",  900, 0, 0,  ART_BUFF,     STATUS_SHIELD, 600, 0, "Armour"},
+    {"", 0,0,0,0,0,0,0,""}
+};
+
+static const ArtDef dunban_arts[] = {
+    {"Blossom Dance",  480, 0, 55, ART_PHYSICAL, 0, 0, 3, "Blossom Dance"},
+    {"Worldly Slash",  360, 0, 50, ART_PHYSICAL, STATUS_BREAK, 300, 1, "Worldly Slash"},
+    {"Soaring Tempest",540, 0, 65, ART_PHYSICAL, STATUS_TOPPLE, 240, 1, "Soaring Tempest"},
+    {"Peerless",       420, 0, 0,  ART_BUFF,     STATUS_EVADE_UP, 600, 0, "Peerless"},
+    {"Thunder",        300, 0, 45, ART_ETHER,    STATUS_BURN, 300, 1, "Thunder"},
+    {"Cyclone",        360, 0, 55, ART_ETHER,    0, 0, 3, "Cyclone"},
+    {"", 0,0,0,0,0,0,0,""}
+};
+
+static const ArtDef melia_arts[] = {
+    {"Summon Bolt",    240, 0, 40, ART_ETHER,    0, 0, 1, "Summon Bolt"},
+    {"Summon Flare",   300, 0, 55, ART_ETHER,    STATUS_BURN, 360, 3, "Summon Flare"},
+    {"Summon Ice",     240, 0, 38, ART_ETHER,    STATUS_SLOW, 300, 3, "Summon Ice"},
+    {"Mind Blast",     360, 0, 48, ART_ETHER,    STATUS_ARTS_SEAL, 240, 1, "Mind Blast"},
+    {"Release",        420, 0, 0,  ART_BUFF,     0, 0, 0, "Release"},
+    {"Starlight",      480, 0, 70, ART_HEAL,     0, 0, 2, "Starlight"},
+    {"", 0,0,0,0,0,0,0,""}
+};
+
+/* ===== Load Allies ===== */
+static void load_ally(Ally *a, const char *name, const SpriteSheet *sh,
+                      int hp, int atk, int def, int ether, int agi, int luck,
+                      int talent_max, int atb_base, int x, int y,
+                      const ArtDef *arts, u8 tactic)
+{
+    a->name = name; a->sh = sh; a->rt = sheet_load(sh); a->tile = obj_tiles_alloc(16);
+    a->maxhp = a->hp = hp; a->atk = atk; a->def = def; a->ether = ether; a->agi = agi; a->luck = luck;
+    a->talent = 0; a->talent_max = talent_max;
+    a->atb = rnd(atb_base >> 1); a->atb_base = atb_base;
+    a->hx = (s16)x; a->hy = (s16)y; a->ox = a->oy = 0;
+    a->state = AS_IDLE; a->guard = 0; a->last_frame = 255; a->flash = 0; a->t = 0;
+    a->monado_art = MON_NONE; a->tactic = tactic; a->is_healer = (tactic == TACT_HEAL); a->n_arts = 0; a->threat = 0; a->chain_order = -1; a->in_chain = false;
+    for (int i = 0; i < 16; i++) a->status[i] = 0;
+    for (int i = 0; i < MAX_ARTS && arts[i].name[0]; i++) {
+        a->arts[i] = arts[i];
+        a->arts[i].cd = 0;
+        a->n_arts++;
+    }
+    /* Equipment & Gems - initialized to defaults, set properly in battle_begin */
+    a->weapon = a->armor = a->accessory = 0xFFFF;
+    for (int i = 0; i < 3; i++) { a->gem_slots[i] = 0xFF; a->skills[i] = 0xFFFF; }
+
+    /* Apply equipment and gem stat bonuses */
+    apply_equip_bonuses(a);
+
+    /* Apply skill passive effects */
+    apply_skill_passives(a);
+}
+
+static void load_enemy_ex(int enemy_idx, bool pair) {
+    const EnemyDef *def = &g_enemy_defs[enemy_idx];
+    if (!def->name) { enemy_idx = 0; def = &g_enemy_defs[0]; }
+
+    n_enemies = 1; s_tgt = 0;
+    E[0].name = def->name;
+    E[0].sh = def->sheet; E[0].rt = sheet_load(def->sheet); E[0].tile = obj_tiles_alloc(64);
+    E[0].maxhp = E[0].hp = def->hp;
+    E[0].atk = def->atk; E[0].def = def->def; E[0].ether = def->ether; E[0].agi = def->agi;
+    E[0].atb = 0; E[0].atb_need = 190 - def->agi;  /* faster agi = shorter ATB */
+    E[0].dmg = def->atk; E[0].vision_dmg = def->atk * 3; E[0].vision_every = 3;
+    E[0].count = 0; E[0].state = ES_IDLE; E[0].last_frame = 255; E[0].flash = 0; E[0].t = 0; E[0].ox = E[0].oy = 0;
+    E[0].break_resist = def->break_resist;
+    E[0].topple_resist = def->topple_resist;
+    E[0].daze_resist = def->daze_resist;
+    E[0].is_faced = def->is_faced; E[0].aura = def->aura; E[0].aura_timer = 0;
+    for (int i = 0; i < 8; i++) E[0].status[i] = 0;
+
+    /* Store enemy art IDs for AI to use */
+    E[0].n_arts = def->n_arts;
+    for (int i = 0; i < def->n_arts && i < 5; i++) {
+        E[0].arts[i] = def->arts[i];
+    }
+
+    /* Wave 2: Add a second enemy if applicable (simplified for now) */
+    if (pair) {
+        /* Spawn a second M71 alongside the elite */
+        n_enemies = 2;
+        const EnemyDef *def2 = &g_enemy_defs[0];
+        E[1].name = def2->name;
+        E[1].sh = def2->sheet; E[1].rt = sheet_load(def2->sheet); E[1].tile = obj_tiles_alloc(64);
+        E[1].maxhp = E[1].hp = def2->hp;
+        E[1].atk = def2->atk; E[1].def = def2->def; E[1].ether = def2->ether; E[1].agi = def2->agi;
+        E[1].atb = 50; E[1].atb_need = 190 - def2->agi;
+        E[1].dmg = def2->atk; E[1].vision_dmg = def2->atk * 3; E[1].vision_every = 3;
+        E[1].count = 0; E[1].state = ES_IDLE; E[1].last_frame = 255; E[1].flash = 0; E[1].t = 0; E[1].ox = E[1].oy = 0;
+        E[1].break_resist = def2->break_resist;
+        E[1].topple_resist = def2->topple_resist;
+        E[1].daze_resist = def2->daze_resist;
+        E[1].is_faced = def2->is_faced; E[1].aura = def2->aura; E[1].aura_timer = 0;
+        for (int i = 0; i < 8; i++) E[1].status[i] = 0;
+        E[1].n_arts = def2->n_arts;
+        for (int i = 0; i < def2->n_arts && i < 5; i++) {
+            E[1].arts[i] = def2->arts[i];
+        }
+    }
+}
+
+static void load_enemy(int wave) { load_enemy_ex(wave, wave == 1); }
+
+/* ===== FX Load ===== */
+static void fx_load(void) {
+    s_fx_tile = obj_tiles_alloc(FX_TOTAL);
+    bios_lz77_vram(spr_fx_slash.gfx_lz, (void *)OBJ_TILE(s_fx_tile + 0));
+    bios_lz77_vram(spr_fx_hit.gfx_lz, (void *)OBJ_TILE(s_fx_tile + 64));
+    bios_lz77_vram(spr_fx_monado.gfx_lz, (void *)OBJ_TILE(s_fx_tile + 80));
+    bios_lz77_vram(spr_fx_heal.gfx_lz, (void *)OBJ_TILE(s_fx_tile + 144));
+    bios_lz77_vram(spr_fx_boom.gfx_lz, (void *)OBJ_TILE(s_fx_tile + 160));
+    bios_lz77_vram(spr_fx_boom.gfx_lz, (void *)OBJ_TILE(s_fx_tile + 224)); /* BREAK */
+    bios_lz77_vram(spr_fx_boom.gfx_lz, (void *)OBJ_TILE(s_fx_tile + 256)); /* TOPPLE */
+    bios_lz77_vram(spr_fx_boom.gfx_lz, (void *)OBJ_TILE(s_fx_tile + 288)); /* DAZE */
+    bios_lz77_vram(spr_fx_monado.gfx_lz, (void *)OBJ_TILE(s_fx_tile + 320)); /* SHIELD */
+    bios_lz77_vram(spr_fx_monado.gfx_lz, (void *)OBJ_TILE(s_fx_tile + 352)); /* SPEED */
+}
+
+/* ===== Public API ===== */
+void battle_autopilot(bool on) { s_auto = on; }
+bool battle_won(void) { return s_won; }
+bool battle_poll(void) { return battle_update(); }
+
+static void begin(int enemy, bool single) {
+    pool_reset(); obj_reset();
+    still_show(&bg_battle_c9);
+    text_show(true); cv_clear();
+    fx_load();
+    s_pop_tile = obj_tiles_alloc(NPOP * 32);
+    s_pop_pal = obj_pal_alloc(k_pop_pal);
+    for (int i = 0; i < NFX; i++) s_fx[i].on = 0;
+    for (int i = 0; i < NPOP; i++) s_pop[i].on = 0;
+
+    /* Shulk - balanced DPS with Monado */
+    load_ally(&A[0], "SHULK", &spr_b_shulk,
+              150, 14, 8, 12, 10, 15, 100, 118, 14, 140,
+              shulk_arts, TACT_BALANCED);
+    A[0].arts[7] = monado_arts[0]; A[0].arts[8] = monado_arts[1];
+    A[0].arts[9] = monado_arts[2]; A[0].arts[10] = monado_arts[3];
+    A[0].arts[11] = monado_arts[4]; A[0].arts[12] = monado_arts[5];
+    A[0].arts[13] = monado_arts[6]; A[0].n_arts = 14;
+
+    /* Reyn - tank/aggro */
+    load_ally(&A[1], "REYN", &spr_b_reyn,
+              200, 16, 14, 6, 6, 5, 100, 142, 62, 138,
+              reyn_arts, TACT_AGGRO);
+
+    /* Fiora - healer/support/DPS hybrid */
+    load_ally(&A[2], "FIORA", &spr_b_fiora,
+              120, 10, 6, 14, 14, 12, 100, 128, 110, 140,
+              fiora_arts, TACT_HEAL);
+
+    /* Dunban - evasion DPS */
+    load_ally(&A[3], "DUNBAN", &spr_b_dunban,
+              160, 18, 6, 8, 18, 10, 100, 136, 38, 132,
+              dunban_arts, TACT_DPS);
+
+    /* Melia - ether/buff/support */
+    load_ally(&A[4], "MELIA", &spr_b_melia,
+              100, 6, 4, 22, 12, 18, 100, 120, 86, 132,
+              melia_arts, TACT_SUPPORT);
+
+    s_single = single; s_wave = 0;
+    if (single) load_enemy_ex(enemy, false); else load_enemy(0);
+    s_state = BS_INTRO; s_t = 0; s_menu_who = -1; s_menu_sel = 0;
+    s_monado = 0; s_vision_left = 0; s_shield_t = 0; s_speed_t = 0; s_buster_t = 0; s_purge_t = 0;
+    s_won = false; s_ui_dirty = true; s_chain_active = false;
+    s_chain_count = 0; s_chain_max = 3; s_chain_mult = 100;
+    for (int i = 0; i < NALLY; i++) s_chain_gauge[i] = 0;
+    music_play(MUS_BATTLE);
+    gfx_fade_set(16, 0); gfx_fade_to(0, 24, 0);
+}
+
+void battle_begin(int encounter) { (void)encounter; begin(0, false); }
+void battle_begin_field(int enemy) { begin(enemy, true); }
+
+/* ===== UI Panels ===== */
+static void panel(int x, int y, int w, int h) {
+    cv_rect(x, y, w, h, CV_DARK);
+    for (int j = 1; j < h - 1; j++) {
+        int c = j * 3 / (h - 2);
+        cv_rect(x + 1, y + j, w - 2, 1, c == 0 ? CV_FILL_A : c == 1 ? CV_FILL_B : CV_FILL_C);
+    }
+    cv_rect(x + 1, y, w - 2, 1, CV_GOLD); cv_rect(x + 1, y + h - 1, w - 2, 1, CV_GOLD);
+}
+
+/* Party HUD: 5 compact panels, 48 px pitch, bottom of the 240x64 canvas (y 37..63).
+ *   row 1  name                    (>> = aggro)
+ *   row 2  HP number   status tag
+ *   bars   HP / Talent / ATB */
+#define HUD_Y 37
+#define HUD_H 27
+#define HUD_PITCH 48
+
+static void status_one(int i) {
+    Ally *a = &A[i];
+    int x = 1 + i * HUD_PITCH, y = HUD_Y, w = HUD_PITCH - 2;
+    panel(x, y, w, HUD_H);
+    cv_text(x + 3, y - 1, a->name, a->hp ? (a->guard ? CV_CYAN : CV_NAME) : CV_GREY, CV_SHADOW);
+    cv_num(x + 24, y + 8, a->hp, a->hp * 4 < a->maxhp ? CV_RED : CV_WHITE);
+    cv_hbar(x + 3, y + 17, w - 6, 3, a->hp, a->maxhp, CV_GREEN, CV_DARK);
+    cv_hbar(x + 3, y + 21, w - 6, 2, a->talent, a->talent_max, a->talent >= a->talent_max ? CV_GOLD : CV_ORANGE, CV_DARK);
+
+    /* Status tag: the most important effect only (no room for more) */
+    const char *tag = 0; int tc = 0;
+    if (has_status(a, STATUS_DAZE))           { tag = "DZE"; tc = 7; }
+    else if (has_status(a, STATUS_TOPPLE))    { tag = "TPL"; tc = 5; }
+    else if (has_status(a, STATUS_BREAK))     { tag = "BRK"; tc = 3; }
+    else if (has_status(a, STATUS_POISON))    { tag = "PSN"; tc = 4; }
+    else if (has_status(a, STATUS_BURN))      { tag = "BRN"; tc = 2; }
+    else if (has_status(a, STATUS_ARTS_SEAL)) { tag = "SEL"; tc = 8; }
+    else if (has_status(a, STATUS_SLOW))      { tag = "SLW"; tc = 6; }
+    else if (has_status(a, STATUS_SHIELD))    { tag = "SHD"; tc = 10; }
+    else if (has_status(a, STATUS_HASTE))     { tag = "HST"; tc = 9; }
+    else if (has_status(a, STATUS_EVADE_UP))  { tag = "EVD"; tc = 11; }
+    if (tag) cv_text(x + w - 19, y + 8, tag, tc, CV_SHADOW);
+
+    /* Aggro indicator on the highest-threat ally */
+    if (i == highest_threat() && a->threat > 20)
+        cv_text(x + w - 14, y - 1, ">>", CV_RED, CV_SHADOW);
+}
+
+static void draw_menu(void) {
+    if (s_menu_who < 0) return;
+    Ally *a = &A[s_menu_who];
+    int y = 1, h = s_menu_n * 12 + 8;
+    panel(2, y, 132, h);
+    cv_text(10, y + 2, a->name, CV_NAME, CV_SHADOW);
+    for (int i = 0; i < s_menu_n; i++) {
+        int cmd = s_menu_items[i], yy = y + 14 + i * 12;
+        const char *label;
+        bool can = true;
+        switch (cmd) {
+            case CMD_AUTO: label = "Auto-Attack"; break;
+            case CMD_GUARD: label = "Guard"; break;
+            case CMD_TALENT: label = a->talent >= a->talent_max ? "Talent Art!" : "Talent Art"; can = a->talent >= a->talent_max; break;
+            case CMD_CHAIN: label = "Chain Attack"; can = s_chain_active; break;
+            default:
+                if (cmd >= CMD_ART1 && cmd < CMD_ART1 + MAX_ARTS) {
+                    int ai = cmd - CMD_ART1;
+                    if (ai < a->n_arts) {
+                        label = a->arts[ai].label;
+                        can = a->arts[ai].cd == 0;
+                    } else { label = "?"; can = false; }
+                } else { label = "?"; can = false; }
+        }
+        cv_text(18, yy, label, can ? CV_WHITE : CV_GREY, CV_SHADOW);
+        if (cmd >= CMD_ART1 && cmd < CMD_ART1 + MAX_ARTS) {
+            int ai = cmd - CMD_ART1;
+            if (ai < a->n_arts && a->arts[ai].cd) {
+                cv_num(104, yy, a->arts[ai].cd / 60 + 1, CV_ORANGE);
+                cv_text(114, yy, "s", CV_ORANGE, CV_SHADOW);
+            }
+        }
+        if (i == s_menu_sel) cv_text(7, yy, ">", CV_GOLD, CV_SHADOW);
+    }
+    /* Monado gauge + one status line (right column, between the enemy info and the party HUD) */
+    cv_text(140, 24, "MONADO", CV_CYAN, CV_SHADOW);
+    cv_hbar(176, 28, 62, 4, s_monado, 100, CV_CYAN, CV_DARK);
+    const char *st = 0; int sc = CV_CYAN;
+    if (s_chain_active)       { st = "CHAIN ATTACK!"; sc = CV_GOLD; }
+    else if (s_vision_left)   { st = "VISION! L:SHIELD"; sc = CV_RED; }
+    else if (s_buster_t)      { st = "BUSTER READY"; sc = CV_RED; }
+    else if (s_shield_t)      { st = "SHIELD ACTIVE"; }
+    else if (s_speed_t)       { st = "SPEED ACTIVE"; }
+    else if (s_purge_t)       { st = "PURGE READY"; }
+    if (st) cv_text(140, 33, st, sc, CV_SHADOW);
+}
+
+static void ui_draw(void) {
+    if (!s_ui_dirty) return;
+    cv_clear();
+    for (int i = 0; i < NALLY; i++) status_one(i);
+    /* Enemy status: top-right of the canvas, 11 px per enemy */
+    for (int ei = 0; ei < n_enemies; ei++) {
+        int ex = 140, ey = 0 + ei * 12;
+        cv_text(ex, ey, E[ei].name, CV_NAME, CV_SHADOW);
+        cv_hbar(ex, ey + 9, 96, 2, E[ei].hp, E[ei].maxhp, CV_RED, CV_DARK);
+        int sx = ex + cv_width(E[ei].name) + 4;
+        if (enemy_has_status(&E[ei], STATUS_DAZE))        cv_text(sx, ey, "DAZE", 7, CV_SHADOW);
+        else if (enemy_has_status(&E[ei], STATUS_TOPPLE)) cv_text(sx, ey, "TOPPLE", 5, CV_SHADOW);
+        else if (enemy_has_status(&E[ei], STATUS_BREAK))  cv_text(sx, ey, "BREAK", 3, CV_SHADOW);
+        else if (E[ei].aura == 1)                         cv_text(sx, ey, "SPIKE", 3, CV_SHADOW);
+        else if (E[ei].aura == 2)                         cv_text(sx, ey, "SHIELD", 6, CV_SHADOW);
+    }
+    /* ATB bars (bottom of each party panel) */
+    for (int i = 0; i < NALLY; i++) {
+        int x = 1 + i * HUD_PITCH + 3;
+        cv_hbar(x, HUD_Y + 24, HUD_PITCH - 8, 2, A[i].hp ? A[i].atb : 0, A[i].atb_base, CV_GOLD, CV_DARK);
+    }
+    draw_menu();
+    s_ui_dirty = false;
+}
+
+/* ===== Menu Logic ===== */
+static void menu_open(int who) {
+    Ally *a = &A[who];
+    s_menu_who = who; s_menu_sel = 0; s_menu_n = 0;
+    s_menu_items[s_menu_n++] = CMD_AUTO;
+    for (int i = 0; i < a->n_arts && s_menu_n < 6; i++) {
+        if (a->arts[i].cd == 0 || i == a->n_arts - 1) /* always show last few */
+            s_menu_items[s_menu_n++] = CMD_ART1 + i;
+    }
+    if (a->talent >= a->talent_max) s_menu_items[s_menu_n++] = CMD_TALENT;
+    if (s_chain_active) s_menu_items[s_menu_n++] = CMD_CHAIN;
+    s_menu_items[s_menu_n++] = CMD_GUARD;
+    s_ui_dirty = true; sfx_play(SFX_SELECT);
+}
+
+static void choose(int cmd) {
+    Ally *a = &A[s_menu_who];
+    int ai = cmd - CMD_ART1;
+    if (cmd >= CMD_ART1 && cmd < CMD_ART1 + MAX_ARTS && ai < a->n_arts) {
+        if (a->arts[ai].cd > 0) { sfx_play(SFX_CANCEL); return; }
+    }
+    if (cmd == CMD_TALENT && a->talent < a->talent_max) { sfx_play(SFX_CANCEL); return; }
+    if (cmd == CMD_CHAIN && !s_chain_active) { sfx_play(SFX_CANCEL); return; }
+
+    a->cmd = (u8)cmd; a->guard = 0;
+    switch (cmd) {
+        case CMD_AUTO: a->state = AS_AUTO; a->t = 0; break;
+        case CMD_GUARD: a->state = AS_IDLE; a->guard = 1; popup(a->hx, a->hy - 30, "GUARD", 6); break;
+        case CMD_TALENT: a->state = AS_CAST; a->t = 0; a->talent = 0; break;
+        case CMD_CHAIN:
+            s_chain_active = true; s_chain_count = 0; s_chain_mult = 100;
+            for (int i = 0; i < NALLY; i++) s_chain_gauge[i] = A[i].talent_max;
+            a->state = AS_CHAIN; a->t = 0;
+            s_state = BS_CHAIN_INTRO; s_t = 0;
+            sfx_play(SFX_ART); return;
+        default:
+            if (cmd >= CMD_ART1 && ai < a->n_arts) {
+                a->state = AS_CAST; a->t = 0;
+                a->arts[ai].cd = a->arts[ai].cost;
+                a->threat += 10;
+            }
+            break;
+    }
+    s_menu_who = -1; s_ui_dirty = true; sfx_play(SFX_SELECT);
+}
+
+static void menu_update(void) {
+    if (s_menu_who < 0) return;
+    Ally *a = &A[s_menu_who];
+    if (KEY_PRESSED(KEY_UP) && s_menu_sel) { s_menu_sel--; s_ui_dirty = true; sfx_play(SFX_CURSOR); }
+    if (KEY_PRESSED(KEY_DOWN) && s_menu_sel + 1 < s_menu_n) { s_menu_sel++; s_ui_dirty = true; sfx_play(SFX_CURSOR); }
+    if (KEY_PRESSED(KEY_B)) { s_menu_who = -1; s_ui_dirty = true; sfx_play(SFX_CANCEL); return; }
+    if (KEY_PRESSED(KEY_A)) choose(s_menu_items[s_menu_sel]);
+    if (s_auto && (++s_t & 7) == 0) {
+        int cmd = CMD_AUTO;
+        if (a->is_healer && a->hp * 2 < a->maxhp && a->arts[0].cd == 0) cmd = CMD_ART1;
+        else if (a->talent >= a->talent_max && rnd(4) == 0) cmd = CMD_TALENT;
+        else if (a->arts[0].cd == 0 && rnd(3) == 0) cmd = CMD_ART1;
+        choose(cmd);
+    }
+}
+
+/* ===== Ally AI (Auto) ===== */
+static void ally_ai(int i) {
+    Ally *a = &A[i];
+    if (a->hp <= 0 || a->state != AS_IDLE) return;
+
+    a->atb++;
+    if (a->atb < a->atb_base) return;
+    a->atb = 0;
+
+    /* Pick target: highest threat enemy, or random */
+
+    /* Tactics */
+    switch (a->tactic) {
+        case TACT_HEAL: {
+            int best = -1, lowest = 100;
+            for (int j = 0; j < NALLY; j++) if (A[j].hp > 0 && A[j].hp * 100 / A[j].maxhp < lowest) {
+                lowest = A[j].hp * 100 / A[j].maxhp; best = j;
+            }
+            if (best >= 0 && lowest < 50 && a->arts[2].cd == 0) { /* heal art */
+                a->cmd = CMD_ART1 + 2; a->state = AS_CAST; a->t = 0; a->arts[2].cd = a->arts[2].cost; return;
+            }
+            break;
+        }
+        case TACT_AGGRO: {
+            if (a->arts[2].cd == 0 && rnd(3) == 0) { a->cmd = CMD_ART1 + 2; a->state = AS_CAST; a->t = 0; a->arts[2].cd = a->arts[2].cost; a->threat += 30; return; }
+            break;
+        }
+        case TACT_DPS: {
+            if (a->arts[0].cd == 0 && rnd(2) == 0) { a->cmd = CMD_ART1; a->state = AS_CAST; a->t = 0; a->arts[0].cd = a->arts[0].cost; return; }
+            break;
+        }
+        case TACT_SUPPORT: {
+            if (a->arts[5].cd == 0 && rnd(4) == 0) { a->cmd = CMD_ART1 + 5; a->state = AS_CAST; a->t = 0; a->arts[5].cd = a->arts[5].cost; return; }
+            break;
+        }
+        default: break;
+    }
+
+    /* Default: auto-attack */
+    a->state = AS_AUTO; a->t = 0; a->cmd = CMD_AUTO;
+}
+
+/* ===== Ally State Update ===== */
+static void actor_update(Ally *a) {
+    int tx = 104;
+    switch (a->state) {
+    case AS_AUTO:
+    case AS_DASH:
+        a->ox += 4;
+        if (a->hx + a->ox >= tx) { a->ox = (s16)(tx - a->hx); a->state = AS_STRIKE; a->t = 0; }
+        break;
+    case AS_STRIKE:
+        if (a->t++ == 5) {
+            int dmg = calc_damage(a->atk, E[s_tgt].def, a->arts[0].dmg, 8);
+            bool crit = rnd(8) == 0;
+            if (crit) dmg += dmg >> 1;
+            enemy_hurt(s_tgt, dmg, crit, false, 0, 0);
+            fx_spawn(FX_SLASH, ENEMY_X - 20, ENEMY_Y - 32); sfx_play(SFX_SLASH);
+            a->talent += 8; if (a->talent > a->talent_max) a->talent = a->talent_max;
+            a->threat += 5;
+        }
+        if (a->t > 14) a->state = AS_BACK;
+        break;
+    case AS_CAST:
+        if (a->t++ == 7) {
+            int art_idx = a->cmd - CMD_ART1;
+            if (art_idx < 0 || art_idx >= a->n_arts) art_idx = 0;
+            ArtDef *art = &a->arts[art_idx];
+            a->talent += 5; if (a->talent > a->talent_max) a->talent = a->talent_max;
+
+            switch (art->type) {
+                case ART_PHYSICAL: {
+                    int dmg = calc_damage(a->atk, E[s_tgt].def, art->dmg, 10);
+                    bool crit = rnd(6) == 0;
+                    if (crit) dmg += dmg >> 1;
+                    enemy_hurt(s_tgt, dmg, crit, false, art->status, art->status_dur);
+                    fx_spawn(FX_SLASH, ENEMY_X - 20, ENEMY_Y - 32);
+                    if (art->status == STATUS_BREAK) fx_spawn(FX_BREAK, ENEMY_X, ENEMY_Y - 30);
+                    if (art->status == STATUS_TOPPLE) fx_spawn(FX_TOPPLE, ENEMY_X, ENEMY_Y - 30);
+                    if (art->status == STATUS_DAZE) fx_spawn(FX_DAZE, ENEMY_X, ENEMY_Y - 30);
+                    sfx_play(SFX_ART);
+                    break;
+                }
+                case ART_ETHER: {
+                    int dmg = calc_ether_dmg(a->ether, E[s_tgt].ether, art->dmg, 10);
+                    enemy_hurt(s_tgt, dmg, false, true, art->status, art->status_dur);
+                    fx_spawn(FX_MONADO, ENEMY_X, ENEMY_Y - 30);
+                    sfx_play(SFX_ART);
+                    break;
+                }
+                case ART_HEAL: {
+                    int best = 0;
+                    for (int i = 1; i < NALLY; i++) if (A[i].hp * A[best].maxhp < A[best].hp * A[i].maxhp) best = i;
+                    A[best].hp += art->dmg; if (A[best].hp > A[best].maxhp) A[best].hp = A[best].maxhp;
+                    int x, y; ally_pos(&A[best], &x, &y); fx_spawn(FX_HEAL, x, y - 20); popup(x, y - 34, "HEAL", 4); sfx_play(SFX_HEAL);
+                    break;
+                }
+                case ART_BUFF: {
+                    if (art->status) {
+                        apply_status(a, art->status, art->status_dur);
+                        if (art->status == STATUS_SHIELD) fx_spawn(FX_SHIELD, a->hx, a->hy - 20);
+                        if (art->status == STATUS_EVADE_UP) fx_spawn(FX_SPEED, a->hx, a->hy - 20);
+                        if (art->status == STATUS_HASTE) a->atb_base = a->atb_base * 3 / 4;
+                    }
+                    popup(a->hx, a->hy - 34, art->label, 6);
+                    sfx_play(SFX_ART);
+                    break;
+                }
+                case ART_DEBUFF: {
+                    if (art->status) apply_enemy_status(&E[s_tgt], art->status, art->status_dur);
+                    if (art == &a->arts[3] || art == &a->arts[4]) { /* Monado Buster/Purge */
+                        if (art == &a->arts[3]) { s_buster_t = 300; fx_spawn(FX_MONADO, ENEMY_X, ENEMY_Y - 30); popup(ENEMY_X, ENEMY_Y - 60, "BUSTER!", 3); }
+                        if (art == &a->arts[4]) { s_purge_t = 300; fx_spawn(FX_MONADO, ENEMY_X, ENEMY_Y - 30); E[s_tgt].aura = 0; E[s_tgt].aura_timer = 0; popup(ENEMY_X, ENEMY_Y - 60, "PURGE!", 6); }
+                        sfx_play(SFX_MONADO);
+                    } else {
+                        fx_spawn(FX_MONADO, ENEMY_X, ENEMY_Y - 30);
+                        sfx_play(SFX_ART);
+                    }
+                    break;
+                }
+                case ART_BREAK: case ART_TOPPLE: case ART_DAZE: {
+                    int dmg = calc_damage(a->atk, E[s_tgt].def, art->dmg, 10);
+                    enemy_hurt(s_tgt, dmg, false, false, art->status, art->status_dur);
+                    fx_spawn(FX_SLASH, ENEMY_X - 20, ENEMY_Y - 32);
+                    if (art->status == STATUS_BREAK) fx_spawn(FX_BREAK, ENEMY_X, ENEMY_Y - 30);
+                    if (art->status == STATUS_TOPPLE) fx_spawn(FX_TOPPLE, ENEMY_X, ENEMY_Y - 30);
+                    if (art->status == STATUS_DAZE) fx_spawn(FX_DAZE, ENEMY_X, ENEMY_Y - 30);
+                    sfx_play(SFX_ART);
+                    break;
+                }
+            }
+            s_ui_dirty = true;
+        }
+        if (a->t > 22) a->state = AS_IDLE;
+        break;
+    case AS_BACK:
+        a->ox -= 4;
+        if (a->ox <= 0) { a->ox = 0; a->state = AS_IDLE; }
+        break;
+    case AS_HURT: if (++a->t > 12) a->state = AS_IDLE; break;
+    case AS_CHAIN:
+        /* Chain attack handled in chain state */
+        break;
+    default: break;
+    }
+    if (a->flash) a->flash--;
+    tick_status(a);
+
+    /* Cooldown tick */
+    for (int i = 0; i < a->n_arts; i++) if (a->arts[i].cd > 0) a->arts[i].cd--;
+
+    /* Monado art timers */
+    if (a->monado_art == MON_VISION && s_vision_left) { /* handled globally */ }
+    if (a->monado_art == MON_SHIELD && s_shield_t) { /* handled globally */ }
+    if (a->monado_art == MON_SPEED && s_speed_t) { /* handled globally */ }
+}
+
+/* ===== Enemy AI ===== */
+static void enemy_update(void) {
+    for (int ei = 0; ei < n_enemies; ei++) {
+        Enemy *e = &E[ei];
+        if (e->hp <= 0) continue;
+
+        tick_enemy_status(e);
+
+        switch (e->state) {
+        case ES_IDLE:
+            if (e->atb >= e->atb_need) { e->atb = 0; e->target = (u8)highest_threat(); e->state = ES_WINDUP; e->t = 0; }
+            break;
+        case ES_WINDUP:
+            if (++e->t == 16 && (e->count % e->vision_every) == e->vision_every - 1 && s_monado >= 35 && !s_vision_left) {
+                s_vision_left = 88; s_vision_target = e->target; s_ui_dirty = true;
+                popup(ENEMY_X, ENEMY_Y - 64, "VISION!", 3); fx_spawn(FX_MONADO, ENEMY_X, ENEMY_Y - 36); sfx_play(SFX_VISION);
+            }
+            if (e->t > 28) { e->state = ES_LUNGE; e->t = 0; }
+            break;
+        case ES_LUNGE:
+            e->ox -= 4;
+            if (e->ox < -36) { e->ox = -36; e->state = ES_RETURN; e->t = 0; }
+            break;
+        case ES_RETURN:
+            if (e->t++ == 3) {
+                int dmg = calc_damage(e->atk, A[e->target].def, e->dmg, 6);
+                if (s_shield_t) { dmg = 0; popup(ENEMY_X, ENEMY_Y - 56, "SHIELD!", 6); }
+                if (has_status(&A[e->target], STATUS_EVADE_UP) && rnd(3) == 0) {
+                    popup(A[e->target].hx, A[e->target].hy - 28, "MISS", 6);
+                } else {
+                    ally_hurt(e->target, dmg, false);
+                }
+                e->count++;
+            }
+            e->ox += 4;
+            if (e->ox >= 0) { e->ox = 0; e->state = ES_IDLE; }
+            break;
+        case ES_HURT: if (++e->t > 10) e->state = ES_IDLE; break;
+        case ES_TOPPLE: if (++e->t > 180) { e->state = ES_IDLE; e->status[1] = 0; } break;
+        case ES_DAZE: if (++e->t > 120) { e->state = ES_IDLE; e->status[2] = 0; } break;
+        case ES_DYING: if (++e->t > 30) e->state = ES_GONE; break;
+        default: break;
+        }
+        if (e->flash) e->flash--;
+
+        /* Status state transitions */
+        if (enemy_has_status(e, STATUS_BREAK) && e->state == ES_IDLE && rnd(2) == 0) {
+            /* Can be toppled */
+        }
+        if (enemy_has_status(e, STATUS_TOPPLE) && e->state == ES_IDLE) {
+            e->state = ES_TOPPLE; e->t = 0;
+        }
+        if (enemy_has_status(e, STATUS_DAZE) && e->state == ES_IDLE) {
+            e->state = ES_DAZE; e->t = 0;
+        }
+
+        /* Spike aura damage on hit */
+        if (e->aura == 1 && e->state == ES_RETURN && e->t == 4) {
+            for (int i = 0; i < NALLY; i++) if (A[i].hp > 0) {
+                int dmg = 8;
+                if (has_status(&A[i], STATUS_SHIELD)) dmg = 0;
+                ally_hurt(i, dmg, true);
+            }
+        }
+    }
+}
+
+/* ===== Vision / Monado ===== */
+static void vision_update(void) {
+    if (!s_vision_left) return;
+
+    /* Vision flash - slow-mo preview effect */
+    if (s_vision_left == 88 || s_vision_left == 86 || s_vision_left == 84) {
+        cv_rect(0, 0, 240, 160, CV_RED);  /* Flash screen red */
+        cv_text(100, 70, "VISION!", CV_GOLD, CV_SHADOW);
+    }
+
+    if (KEY_PRESSED(KEY_L) && s_monado >= 35) {
+        s_monado -= 35; s_shield_t = 420; s_vision_left = 0; s_ui_dirty = true;
+        popup(112, 92, "MONADO SHIELD", 6); fx_spawn(FX_SHIELD, 112, 88); sfx_play(SFX_MONADO);
+        return;
+    }
+    if (KEY_PRESSED(KEY_R) && s_monado >= 35) {
+        s_monado -= 35; s_speed_t = 420; s_vision_left = 0; s_ui_dirty = true;
+        popup(112, 92, "MONADO SPEED", 6); fx_spawn(FX_SPEED, 112, 88); sfx_play(SFX_MONADO);
+        return;
+    }
+    if (s_auto && s_vision_left < 50 && s_monado >= 35) {
+        s_monado -= 35; s_shield_t = 420; s_vision_left = 0; s_ui_dirty = true;
+        fx_spawn(FX_SHIELD, 112, 88); sfx_play(SFX_MONADO); return;
+    }
+    if (--s_vision_left == 0) s_ui_dirty = true;
+}
+
+static void monado_timers(void) {
+    if (s_shield_t) { s_shield_t--; if (s_shield_t == 0) s_ui_dirty = true; }
+    if (s_speed_t) { s_speed_t--; if (s_speed_t == 0) { A[0].atb_base = 118; s_ui_dirty = true; } }
+    if (s_buster_t) { s_buster_t--; if (s_buster_t == 0) s_ui_dirty = true; }
+    if (s_purge_t) { s_purge_t--; if (s_purge_t == 0) s_ui_dirty = true; }
+}
+
+/* ===== Chain Attack ===== */
+static void chain_update(void) {
+    if (!s_chain_active) return;
+
+    switch (s_state) {
+        case BS_CHAIN_INTRO:
+            if (++s_t > 30) { s_state = BS_CHAIN_SELECT; s_t = 0; s_menu_who = 0; s_menu_sel = 0; s_menu_n = 0; }
+            break;
+        case BS_CHAIN_SELECT:
+            /* Select next party member's art */
+            for (int i = 0; i < NALLY; i++) if (A[i].hp > 0 && A[i].chain_order == -1) {
+                A[i].chain_order = s_chain_count;
+                s_menu_who = i;
+                menu_open(i);
+                s_state = BS_CHAIN_SELECT; /* wait for input */
+                return;
+            }
+            /* All selected, execute */
+            s_state = BS_CHAIN_EXEC; s_t = 0;
+            break;
+        case BS_CHAIN_EXEC:
+            if (s_t == 0) {
+                for (int i = 0; i < NALLY; i++) if (A[i].chain_order == s_chain_count) {
+                    Ally *a = &A[i];
+                    int art_idx = a->cmd - CMD_ART1;
+                    if (art_idx < 0 || art_idx >= a->n_arts) art_idx = 0;
+                    ArtDef *art = &a->arts[art_idx];
+                    retarget();
+
+                    int dmg = 0;
+                    if (art->type == ART_PHYSICAL) dmg = calc_damage(a->atk, E[s_tgt].def, art->dmg * s_chain_mult / 100, 10);
+                    else if (art->type == ART_ETHER) dmg = calc_ether_dmg(a->ether, E[s_tgt].ether, art->dmg * s_chain_mult / 100, 10);
+
+                    if (dmg > 0) { enemy_hurt(s_tgt, dmg, false, art->type == ART_ETHER, 0, 0); fx_spawn(FX_SLASH, ENEMY_X - 20, ENEMY_Y - 32); }
+
+                    s_chain_mult += 25; /* Chain multiplier increases */
+                    popup(120, 70, "CHAIN!", 8);
+                    sfx_play(SFX_ART);
+                }
+                s_chain_count++;
+                retarget();
+                if (s_chain_count >= NALLY || all_enemies_dead()) {
+                    s_chain_active = false;
+                    for (int i = 0; i < NALLY; i++) A[i].chain_order = -1;
+                    if (all_enemies_dead()) { s_state = BS_WAVE; s_t = 0; }
+                    else { s_state = BS_FIGHT; s_t = 0; s_menu_who = -1; }
+                    s_ui_dirty = true;
+                }
+            }
+            if (++s_t > 30) s_t = 0;
+            break;
+    }
+
+    /* Chain attack UI - draw multiplier and prompts */
+    if (s_chain_active && s_state == BS_CHAIN_SELECT) {
+        cv_text(10, 10, "CHAIN ATTACK!", CV_GOLD, CV_SHADOW);
+        char buf[16];
+        buf[0] = 'x'; buf[1] = '0' + s_chain_mult / 100; buf[2] = '.'; buf[3] = '0' + (s_chain_mult % 100) / 10; buf[4] = 0;
+        cv_text(10, 22, buf, CV_GOLD, CV_SHADOW);
+        cv_text(10, 34, A[s_menu_who].name, CV_NAME, CV_SHADOW);
+        cv_text(10, 46, "Select Art", CV_WHITE, CV_SHADOW);
+    }
+}
+
+/* ===== Draw Sprites ===== */
+static void draw_sprites(void) {
+    oam_begin();
+    for (int i = 0; i < NALLY; i++) {
+        Ally *a = &A[i];
+        int x, y; ally_pos(a, &x, &y);
+        int fr = a->state == AS_DOWN ? 10 : a->state == AS_VICTORY ? 8 + ((s_t >> 4) & 1) :
+                 a->state == AS_STRIKE ? 3 : a->state == AS_DASH || a->state == AS_AUTO ? 2 : a->state == AS_CAST ? 6 + ((s_t >> 3) & 1) :
+                 a->state == AS_HURT ? 5 : a->state == AS_CHAIN ? 7 : ((s_t >> 4) & 1);
+        if (fr != a->last_frame) { sheet_upload(a->rt, fr, a->tile); a->last_frame = (u8)fr; }
+        int pal = a->rt->pal;
+        if (a->flash) pal ^= 1; /* flash effect */
+        oam_add(x - 16, y - 32, SPR_32x32, a->tile, pal, 1, 0);
+
+        /* Status indicators */
+        if (has_status(a, STATUS_SHIELD)) oam_add(x - 16, y - 44, SPR_16x16, s_fx_tile + 320, PAL_OBJ_FX, 0, 0);
+        if (has_status(a, STATUS_EVADE_UP)) oam_add(x, y - 44, SPR_16x16, s_fx_tile + 352, PAL_OBJ_FX, 0, 0);
+    }
+    for (int ei = 0; ei < n_enemies; ei++) {
+        Enemy *e = &E[ei];
+        if (e->state == ES_GONE) continue;
+        int fr = e->state == ES_LUNGE || e->state == ES_WINDUP ? 2 :
+                 e->state == ES_TOPPLE ? 3 :
+                 e->state == ES_DAZE ? 3 :
+                 e->flash ? 3 : ((s_t >> 4) & 1);
+        if (fr != e->last_frame) { sheet_upload(e->rt, fr, e->tile); e->last_frame = (u8)fr; }
+        int ex = ENEMY_X + e->ox - 32 + ei * 20;
+        int ey = ENEMY_Y + e->oy - 64;
+        oam_add(ex, ey, SPR_64x64, e->tile, e->rt->pal, 1, 0);
+        if (e->aura == 1) oam_add(ex + 8, ey - 16, SPR_32x32, s_fx_tile + 160, PAL_OBJ_FX, 0, 0);
+        if (e->aura == 2) oam_add(ex + 8, ey - 16, SPR_32x32, s_fx_tile + 320, PAL_OBJ_FX, 0, 0);
+    }
+    if (s_shield_t) { fx_spawn(FX_SHIELD, 112, 100); s_shield_t--; }
+    if (s_speed_t) { fx_spawn(FX_SPEED, 112, 100); s_speed_t--; }
+    for (int i = 0; i < NFX; i++) if (s_fx[i].on) {
+        Fx *f = &s_fx[i]; int frame = bios_div(f->t, k_fx_speed[f->kind]);
+        if (frame >= k_fx_frames[f->kind]) { f->on = 0; continue; }
+        f->t++;
+        int big = f->kind == FX_SLASH || f->kind == FX_MONADO || f->kind == FX_BOOM || f->kind == FX_BREAK || f->kind == FX_TOPPLE || f->kind == FX_DAZE;
+        int tile = s_fx_tile + k_fx_off[f->kind] + frame * (big ? 16 : 4);
+        oam_add(f->x - (big ? 16 : 8), f->y - (big ? 16 : 8), big ? SPR_32x32 : SPR_16x16, tile, PAL_OBJ_FX, 0, 0);
+    }
+    for (int i = 0; i < NPOP; i++) if (s_pop[i].on) {
+        Pop *p = &s_pop[i];
+        if (++p->t > 44) { p->on = 0; continue; }
+        if (p->t <= 36 || !(p->t & 1)) oam_add(p->x - 32, p->y - 16 - (p->t < 16 ? p->t : 16), SPR_64x32, s_pop_tile + i * 32, s_pop_pal, 0, 0);
+    }
+}
+
+/* ===== Main Battle Loop ===== */
+bool battle_update(void) {
+    if (s_state == BS_DONE) return true;
+    s_t++;
+    retarget();
+    monado_timers();
+    vision_update();
+    chain_update();
+
+    if (s_state == BS_INTRO) {
+        if (s_t == 12) popup(ENEMY_X, ENEMY_Y - 60, "MECHON!", 3);
+        if (s_t > 42) { s_state = BS_FIGHT; s_t = 0; }
+    } else if (s_state == BS_FIGHT) {
+        if (s_menu_who >= 0) menu_update();
+        else {
+            for (int i = 0; i < NALLY; i++) if (A[i].hp > 0 && A[i].state == AS_IDLE) {
+                A[i].guard = 0;
+                ally_ai(i);
+                if (s_menu_who >= 0) break;
+            }
+            for (int ei = 0; ei < n_enemies; ei++) E[ei].atb++;
+        }
+        for (int i = 0; i < NALLY; i++) actor_update(&A[i]);
+        enemy_update();
+
+        bool all_dead = true;
+        for (int ei = 0; ei < n_enemies; ei++) if (E[ei].hp > 0) all_dead = false;
+        if (all_dead) { s_state = BS_WAVE; s_t = 0; }
+        if (!alive_count()) { s_state = BS_LOSE; s_t = 0; music_fade(30); }
+    } else if (s_state == BS_WAVE) {
+        bool last = s_wave || s_single;
+        if (s_t == 1) { popup(120, 70, last ? "VICTORY!" : "ANOTHER ONE!", 5); music_play(MUS_VICTORY); }
+        if (++s_t > 72) {
+            if (!last) { s_wave = 1; load_enemy(1); music_play(MUS_BATTLE); s_state = BS_FIGHT; s_t = 0; s_ui_dirty = true; }
+            else { s_state = BS_VICTORY; s_t = 0; s_won = true; music_play(MUS_VICTORY); for (int i = 0; i < NALLY; i++) if (A[i].hp) A[i].state = AS_VICTORY; }
+        }
+    } else if (s_state == BS_VICTORY || s_state == BS_LOSE) {
+        if (s_t++ > 150 || KEY_PRESSED(KEY_A)) s_state = BS_DONE;
+    }
+    ui_draw();
+    draw_sprites();
+    return s_state == BS_DONE;
+}
