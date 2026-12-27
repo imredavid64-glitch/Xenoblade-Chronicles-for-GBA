@@ -1,3 +1,10 @@
 ﻿src/gen/audio_data.c
 tools/audio/cache/
 src/gen/
+build/
+*.gba
+*.elf
+*.zip
+*.bin
+arm-toolchain-*/
+tools/audio/cache/
